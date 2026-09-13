@@ -192,7 +192,7 @@ list(FILTER GS_SOURCES EXCLUDE REGEX "/script_model\\.cpp$")
 list(FILTER GS_SOURCES EXCLUDE REGEX "/scripts/box2d/")
 
 # Choose platform-specific window script
-if (TARGET_PLATFORM MATCHES "arm64-ios|x86_64-ios")
+if (TARGET_PLATFORM MATCHES "arm64-ios|arm64_sim-ios")
     list(APPEND GS_SOURCES "${GS_SRC_DIR}/scripts/window/script_window_ios.mm")
 elseif (TARGET_PLATFORM MATCHES "armv7-android|arm64-android|x86_64-android")
     list(APPEND GS_SOURCES "${GS_SRC_DIR}/scripts/window/script_window_android.cpp")
@@ -216,6 +216,7 @@ target_include_directories(gamesys PUBLIC
     "${CMAKE_CURRENT_BINARY_DIR}")
 foreach(_gamesys_dependency IN ITEMS
     gamesys_proto_headers
+    font_glyphbank_ddf_header
     graphics_proto_header
     input_proto_headers
     particle_proto_headers
