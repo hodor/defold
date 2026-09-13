@@ -57,7 +57,6 @@
             [editor.keymap :as keymap]
             [editor.localization :as localization]
             [editor.lsp :as lsp]
-            [editor.lua :as lua]
             [editor.markdown :as markdown]
             [editor.menu-items :as menu-items]
             [editor.notifications :as notifications]
@@ -2726,7 +2725,10 @@
 (def ^:private debug-hover-eval-excluded-words
   "Words the expression extractor accepts but that never name a value worth a
   debugger evaluation round-trip."
-  (reduce into #{} [lua/control-flow-keywords lua/logic-keywords lua/lua-constants]))
+  #{"and" "or" "not"
+    "break" "do" "else" "for" "if" "elseif" "return" "then" "repeat" "while" "until" "end" "function"
+    "local" "goto" "in"
+    "nil" "false" "true"})
 
 (defn- request-debug-hover!
   "Resolves the debug value at `request-cursor` and stores it in
