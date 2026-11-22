@@ -43,7 +43,6 @@
             [editor.code.data :as data]
             [editor.code.resource :as r]
             [editor.code.util :refer [split-lines]]
-            [editor.debugging.mobdebug :as mobdebug]
             [editor.debugging.variable-hover :as variable-hover]
             [editor.debugging.variable-tree :as variable-tree]
             [editor.defold-project :as project]
@@ -57,7 +56,7 @@
             [editor.keymap :as keymap]
             [editor.localization :as localization]
             [editor.lsp :as lsp]
-            [editor.markdown :as markdown]
+            [editor.markdown-view :as markdown-view]
             [editor.menu-items :as menu-items]
             [editor.notifications :as notifications]
             [editor.os :as os]
@@ -91,7 +90,8 @@
            [java.util BitSet Collection]
            [java.util.concurrent ConcurrentHashMap]
            [java.util.regex Pattern]
-           [javafx.beans.binding ObjectBinding]
+           [javafx.beans Observable]
+           [javafx.beans.binding Bindings ObjectBinding]
            [javafx.beans.property Property SimpleBooleanProperty SimpleDoubleProperty SimpleObjectProperty SimpleStringProperty]
            [javafx.beans.value ChangeListener]
            [javafx.event Event EventHandler]
@@ -1739,10 +1739,12 @@
   ;; both popup and canvas mouse events...
   (property hover-mouse-over-popup g/Bool (default false) (dynamic visible (g/constantly false)))
   ;; all displayed hovered regions
-  (output hover-showing-regions g/Any :cached (g/fnk [visible-regions hover-showing-cursor hover-showing-debug-region debugger-suspension-variables]
+  (output hover-showing-regions g/Any :cached (g/fnk [visible-regions hover-showing-cursor hover-showing-debug-region debugger-suspension-frame]
                                                 (when hover-showing-cursor
-                                                  (let [debug-region (when (and debugger-suspension-variables
+                                                  (let [debug-region (when (and debugger-suspension-frame
                                                                                 hover-showing-debug-region
+                                                                                (variable-hover/same-frame? debugger-suspension-frame
+                                                                                                            (:suspension-frame hover-showing-debug-region))
                                                                                 (data/cursor-range-contains-exclusive? hover-showing-debug-region hover-showing-cursor))
                                                                        hover-showing-debug-region)
                                                         lsp-regions (->> visible-regions
@@ -1807,7 +1809,7 @@
   (input open-views g/Any) ;; open views from app-view
   (input project g/NodeID) ;; used for completions doc popup, e.g. for opening defold:// URIs
   (input debugger-execution-locations g/Any)
-  (input debugger-suspension-variables g/Any)
+  (input debugger-suspension-frame g/Any)
   (input keymap g/Any)
 
   (output completion-context g/Any :cached produce-completion-context)
@@ -2363,6 +2365,26 @@
 
 (def ^:private ^:const completion-icon-text-spacing 4.0)
 
+(defn completion-doc-placement
+  "Place the completion doc popup next to the completion list on the screen.
+
+  Prefers the right side of the list, unless the preferred width only fits on
+  the left or the left has more space. Returns a map with :x, :width, and :side
+  (:left or :right)."
+  [^Rectangle2D screen-bounds ^double list-x ^double list-width ^double pref-width]
+  (let [spacing 6.0
+        left-space (- list-x (.getMinX screen-bounds) spacing)
+        right-space (- (.getMaxX screen-bounds) (+ list-x list-width spacing))]
+    (if (or (<= pref-width right-space)
+            (<= left-space right-space))
+      {:x (+ list-x list-width spacing)
+       :width (min pref-width right-space)
+       :side :right}
+      (let [width (min pref-width left-space)]
+        {:x (- list-x width spacing)
+         :width width
+         :side :left}))))
+
 (defn- completion-list-cell-view [view-node completion]
   (if completion
     (let [text (:display-string completion)
@@ -2509,9 +2531,9 @@
               :desc {:fx/type ui/ext-value :value canvas}
               :popup
               {:fx/type fx.popup/lifecycle
-               :anchor-x (- (.getX anchor) 12.0)
-               :anchor-y (- (.getY anchor) 4.0)
-               :anchor-location :window-top-left
+               :anchor-x (.getX anchor)
+               :anchor-y (.getY anchor)
+               :anchor-location :content-top-left
                :showing completions-showing
                :auto-fix false
                :auto-hide true
@@ -2520,17 +2542,9 @@
                :content [{:fx/type fx/ext-get-ref :ref :content}]}}]
             completions-doc
             (conj
-              (let [pref-doc-width 350.0
-                    doc-max-height (- (.getMaxY screen-bounds) (.getY anchor))
-                    spacing 6.0
-                    left-space (- (.getX anchor) spacing)
-                    right-space (- (.getMaxX screen-bounds)
-                                   (+ (.getX anchor) completions-width spacing))
-                    align-right (or (<= pref-doc-width right-space)
-                                    (<= left-space right-space))
-                    doc-width (if align-right
-                                (min pref-doc-width right-space)
-                                (min pref-doc-width left-space))
+              (let [doc-max-height (- (.getMaxY screen-bounds) (.getY anchor))
+                    {doc-x :x doc-width :width doc-side :side}
+                    (completion-doc-placement screen-bounds (.getX anchor) completions-width 450.0)
                     {:keys [detail doc type tags]} selected-completion
                     deprecated (contains? tags :deprecated)
                     small-text (or detail (some-> type name (string/replace "-" " ")))
@@ -2548,12 +2562,9 @@
                  :desc {:fx/type fx/ext-get-ref :ref :content}
                  :popup
                  {:fx/type fx.popup/lifecycle
-                  :anchor-x (let [x (- (.getX anchor) 12.0)]
-                              (if align-right
-                                (+ x completions-width spacing)
-                                (- x doc-width spacing)))
-                  :anchor-y (- (.getY anchor) 5.0)
-                  :anchor-location :window-top-left
+                  :anchor-x doc-x
+                  :anchor-y (.getY anchor)
+                  :anchor-location :content-top-left
                   :showing true
                   :auto-fix false
                   :auto-hide false
@@ -2563,8 +2574,9 @@
                              :children [{:fx/type fx.region/lifecycle
                                          :style-class "flat-list-doc-background"}
                                         (cond->
-                                          {:fx/type markdown/view
+                                          {:fx/type markdown-view/view
                                            :base-url (:base-url doc)
+                                           :code-block-scroll-key (completion-identifier selected-completion)
                                            :event-filter (fn [e]
                                                            (when (instance? KeyEvent e)
                                                              (let [^KeyEvent e e
@@ -2581,7 +2593,7 @@
                                                       small-string small-string
                                                       doc-string doc-string
                                                       :else "<small>no documentation</small>")}
-                                          (not align-right)
+                                          (= :left doc-side)
                                           (assoc :min-width doc-width))]}]}})))}}))))
 
 (node-types/register-node-type-name! CodeEditorView "code")
@@ -2903,8 +2915,8 @@
                                   {:hover-showing-lsp-regions hover-lsp-regions}))]
           (set-properties! view-node nil properties))))))
 
-;; one debug session serves all editor views; at most one hover EXEC runs
-;; against it at a time
+;; one debug session serves all editor views; at most one hover inspection
+;; runs against it at a time
 (defonce ^:private debug-hover-eval-in-flight (atom false))
 
 (def ^:private debug-hover-eval-excluded-words
@@ -2917,40 +2929,44 @@
 
 (defn- request-debug-hover!
   "Resolves the debug value at `request-cursor` and stores it in
-  `:hover-showing-debug-region`. Runs off the FX thread since resolution can
-  block on debugger socket round-trips."
+  `:hover-showing-debug-region`. Runs off the FX thread since resolution
+  blocks on debugger round-trips."
   [view-node request-cursor evaluation-context]
-  (when-some [suspension-variables (get-property view-node :debugger-suspension-variables evaluation-context)]
+  (when-some [suspension-frame (get-property view-node :debugger-suspension-frame evaluation-context)]
     (let [lines (get-property view-node :lines evaluation-context)
           node-id+type+resource (get-property view-node :node-id+type+resource evaluation-context)]
       (future
         (try
           (let [proj-path (some-> node-id+type+resource (get 2) resource/proj-path)
                 expr (data/identifier-expression-at-cursor lines request-cursor)
-                region (variable-hover/variable-hover-region suspension-variables proj-path expr)
-                region (or region
-                           (when-some [{:keys [text cursor-range]} expr]
-                             (when (and (= proj-path (:file suspension-variables))
-                                        (not (contains? debug-hover-eval-excluded-words text)))
-                               (when-some [debug-session (:debug-session suspension-variables)]
-                                 (when (and (= :suspended (mobdebug/state debug-session))
-                                            (compare-and-set! debug-hover-eval-in-flight false true))
-                                   (try
-                                     (let [ret (mobdebug/exec debug-session text (:frame-index suspension-variables 0))]
-                                       (when-some [result (:result ret)]
-                                         (when-some [[_ value] (first result)]
-                                           (variable-hover/evaluated-region text value cursor-range))))
-                                     (finally
-                                       (reset! debug-hover-eval-in-flight false))))))))]
+                region (cond
+                         (or (nil? expr)
+                             (contains? debug-hover-eval-excluded-words (:text expr)))
+                         nil
+
+                         (compare-and-set! debug-hover-eval-in-flight false true)
+                         (try
+                           (variable-hover/variable-hover-region suspension-frame proj-path expr)
+                           (finally
+                             (reset! debug-hover-eval-in-flight false)))
+
+                         :else
+                         ::debug-hover-skipped)]
             (ui/run-later
-              (when (g/node-exists? view-node)
+              (when (and (g/node-exists? view-node)
+                         (not= ::debug-hover-skipped region))
                 (let [showing-cursor (get-property view-node :hover-showing-cursor)]
                   ;; the pointer may have moved within the token while resolution ran
-                  (when (or (= request-cursor showing-cursor)
-                            (and region
-                                 showing-cursor
-                                 (data/cursor-range-contains-exclusive? region showing-cursor)))
-                    (set-properties! view-node nil {:hover-showing-debug-region region}))))))
+                  (if (or (= request-cursor showing-cursor)
+                          (and region
+                               showing-cursor
+                               (data/cursor-range-contains-exclusive? region showing-cursor)))
+                    (set-properties! view-node nil {:hover-showing-debug-region region})
+                    ;; the pointer moved to another token, whose request was
+                    ;; skipped while this one was in flight
+                    (when showing-cursor
+                      (g/with-auto-evaluation-context evaluation-context
+                        (request-debug-hover! view-node showing-cursor evaluation-context))))))))
           (catch Throwable error
             (error-reporting/report-exception! error)))))))
 
@@ -3477,6 +3493,12 @@
       :children)
     (map #(dissoc % :children))))
 
+(def ^:private language-server-loading-message (localization/message "code.language-server.loading"))
+
+(defn- document-symbols->items [document-symbols]
+  (mapv #(select-keys % [:name :kind :selection-range :detail :tags])
+        (flatten-document-symbols document-symbols)))
+
 (handler/defhandler :code.jump-to-symbol :code-view
   (enabled? [view-node evaluation-context]
     (let [resource-node (get-property view-node :resource-node evaluation-context)
@@ -3490,9 +3512,14 @@
             localization (get-property view-node :localization evaluation-context)]
         (if-not (lsp/has-language-servers-running-for-resource? lsp resource)
           (show-no-language-server-for-resource-language-notification! resource)
-          (let [document-symbols (get-property view-node :document-symbols evaluation-context)
-                items (mapv #(select-keys % [:name :kind :selection-range :detail :tags])
-                            (flatten-document-symbols document-symbols))
+          (let [items (document-symbols->items (get-property view-node :document-symbols evaluation-context))
+                items-ref (atom {:items items :loading true})
+                _ (lsp/get-document-symbols!
+                    lsp resource
+                    (fn on-document-symbols [document-symbols]
+                      (ui/run-later
+                        (reset! items-ref {:items (document-symbols->items document-symbols)
+                                           :loading false}))))
                 ;; Previewing moves the cursor as the selection changes, so remember
                 ;; where we started to put it back if the dialog is cancelled.
                 original-view {:cursor-ranges (get-property view-node :cursor-ranges evaluation-context)
@@ -3503,6 +3530,9 @@
                   items
                   localization
                   {:title (localization/message "dialog.jump-to-symbol.title")
+                   :items-ref items-ref
+                   :loading-message language-server-loading-message
+                   :item-key (juxt :name :kind)
                    :ok-label (localization/message "dialog.jump-to-symbol.button.ok")
                    :prompt (localization/message "dialog.jump-to-symbol.prompt")
                    :filter-fn (partial fuzzy-choices/filter-options :name :name)
@@ -4023,7 +4053,7 @@
       {:undoable false}
       (concat
         (g/connect app-view :debugger-execution-locations view-node :debugger-execution-locations)
-        (g/connect app-view :debugger-suspension-variables view-node :debugger-suspension-variables)
+        (g/connect app-view :debugger-suspension-frame view-node :debugger-suspension-frame)
         (gu/connect-existing-outputs resource-node-type resource-node view-node
           [[:completions :completions]
            [:cursor-ranges :cursor-ranges]
@@ -4085,17 +4115,17 @@
 (def ^:private ext-with-hover-tree-view-props
   (fx/make-ext-with-props fx.tree-view/props))
 
-(defn- hover-debug-tree-view [{:keys [expr-text value available-height]}]
+(defn- hover-debug-tree-view [{:keys [suspension-frame variable available-height]}]
   {:fx/type fx.stack-pane/lifecycle
    :style-class ["md-code-block" "debug-hover-tree-block"]
    :children [{:fx/type ext-with-hover-tree-view-props
                :desc {:fx/type fx/ext-instance-factory
                       :create (fn/partial variable-tree/make-expression-tree-view
-                                          expr-text value
+                                          suspension-frame variable
                                           {:min-width hover-popup-content-width
                                            :available-height available-height})}
                :props {:cell-factory {:fx/cell-type fx.tree-cell/lifecycle
-                                      :describe variable-tree/describe-hover-variables-cell}}}]})
+                                      :describe (fn/partial variable-tree/describe-hover-variables-cell suspension-frame)}}}]})
 
 (defn- hover-popup-view [props]
   (let [{:keys [canvas-repaint-info project screen-bounds
@@ -4137,9 +4167,9 @@
           :style-class "hover-background"}
          (let [debug-region (coll/some #(when (= :debug-variable (:type %)) %) hover-showing-regions)
                tree-value (when debug-region
-                            (let [value (:value debug-region)]
-                              (when (variable-tree/expandable-value? value)
-                                value)))
+                            (let [variable (:variable debug-region)]
+                              (when (variable-tree/expandable-value? variable)
+                                variable)))
                markdown-content (->> hover-showing-regions
                                      (e/mapcat
                                        (fn [region]
@@ -4160,7 +4190,7 @@
             :children
             (cond-> []
               (not (string/blank? markdown-content))
-              (conj {:fx/type markdown/view
+              (conj {:fx/type markdown-view/view
                      :content markdown-content
                      :project project
                      :max-width hover-popup-content-width
@@ -4168,8 +4198,8 @@
 
               (some? tree-value)
               (conj {:fx/type hover-debug-tree-view
-                     :expr-text (:expr-text debug-region)
-                     :value tree-value
+                     :suspension-frame (:suspension-frame debug-region)
+                     :variable tree-value
                      :available-height max-popup-height}))})]}]}}))
 
 (defn repaint-view! [view-node elapsed-time {:keys [cursor-visible editable] :as _opts}]
@@ -4686,15 +4716,24 @@
                      :prefs prefs
                      :open-resource-fn open-resource-fn}]
 
-    ;; Canvas stretches to fit view, and updates properties in view node.
-    (b/bind! (.widthProperty canvas) (.widthProperty canvas-pane))
-    (b/bind! (.heightProperty canvas) (.heightProperty canvas-pane))
-    (ui/observe (.widthProperty canvas)
+    ;; Canvas stretches to fit view, and updates properties in view node. When it's not selected, set the width/height to 0
+    ;; so JavaFX can free the GPU resources
+    (b/bind! (.widthProperty canvas)
+             (Bindings/createDoubleBinding
+               (fn canvas-width [] (if (.isSelected tab) (.getWidth canvas-pane) 0.0))
+               (into-array Observable [(.selectedProperty tab)
+                                       (.widthProperty canvas-pane)])))
+    (b/bind! (.heightProperty canvas)
+             (Bindings/createDoubleBinding
+               (fn canvas-height [] (if (.isSelected tab) (.getHeight canvas-pane) 0.0))
+               (into-array Observable [(.selectedProperty tab)
+                                       (.heightProperty canvas-pane)])))
+    (ui/observe (.widthProperty canvas-pane)
                 (fn [_ _ width]
                   (g/transact
                     {:undoable false}
                     (g/set-property view-node :canvas-width width))))
-    (ui/observe (.heightProperty canvas)
+    (ui/observe (.heightProperty canvas-pane)
                 (fn [_ _ height]
                   (g/transact
                     {:undoable false}
@@ -4736,6 +4775,7 @@
     (ui/observe (.selectedProperty tab)
                 (fn [_ _ became-selected?]
                   (when became-selected?
+                    (g/user-data! view-node :canvas-repaint-info nil)
                     ;; Must run-later here since we're not part of the Scene when we observe the property change.
                     ;; Also note that we don't want to steal focus from the inactive tab pane, if present.
                     (ui/run-later

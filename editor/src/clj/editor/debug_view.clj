@@ -21,17 +21,17 @@
             [cljfx.fx.tree-cell :as fx.tree-cell]
             [cljfx.fx.tree-view :as fx.tree-view]
             [clojure.java.io :as io]
-            [clojure.set :as set]
             [clojure.string :as string]
             [dynamo.graph :as g]
             [editor.code.data :as code.data]
             [editor.console :as console]
             [editor.core :as core]
-            [editor.debugging.mobdebug :as mobdebug]
-            [editor.debugging.variable-tree :as variable-tree]
+            [editor.debugging.dap :as dap]
+            [editor.debugging.variables :as debugger-variables]
             [editor.defold-project :as project]
             [editor.dialogs :as dialogs]
             [editor.engine :as engine]
+            [editor.future :as future]
             [editor.fxui :as fxui]
             [editor.handler :as handler]
             [editor.keymap :as keymap]
@@ -44,7 +44,9 @@
             [editor.targets :as targets]
             [editor.ui :as ui]
             [editor.workspace :as workspace]
-            [service.log :as log])
+            [internal.util :as iutil]
+            [service.log :as log]
+            [util.coll :as coll])
   (:import [com.dynamo.lua.proto Lua$LuaModule]
            [java.nio.file Files]
            [java.util Collection]
@@ -107,18 +109,16 @@
   ;; NOTE: This should only depend upon stuff that changes due to a state change
   ;; in the debugger, since selecting the top-frame below will open the suspended
   ;; file and line in the editor.
-  (when (some? debug-session)
-    (let [frames (:stack suspension-state)
-          suspended? (some? frames)
-          items (.getItems call-stack-view)]
-      (if suspended?
+  (when debug-session
+    (let [items (.getItems call-stack-view)]
+      (if-let [frames (:stack suspension-state)]
         (do
           (.setAll items ^Collection frames)
-          (when-some [top-frame (first frames)]
+          (when-let [top-frame (first frames)]
             (ui/select! call-stack-view top-frame)))
         (do
           (.clear items)
-          (.setRoot variables-view nil))))))
+          (debugger-variables/clear! variables-view debug-session))))))
 
 (def ^:private ext-with-list-view-props
   (fx/make-ext-with-props fx.list-view/props))
@@ -153,6 +153,12 @@
              :props {:cell-factory {:fx/cell-type fx.list-cell/lifecycle
                                     :describe describe-call-stack-cell}}}})
 
+(defn describe-variables-cell [{:keys [display-name display-value]}]
+  {:graphic {:fx/type fx.h-box/lifecycle
+             :children [{:fx/type fx.label/lifecycle :text display-name}
+                        {:fx/type fx.label/lifecycle :text " = " :style-class ["label" "equals"]}
+                        {:fx/type fx.label/lifecycle :text display-value}]}})
+
 (def ^:private ext-with-tree-view-props
   (fx/make-ext-with-props fx.tree-view/props))
 
@@ -165,7 +171,7 @@
              :desc {:fx/type ui/ext-value
                     :value variables-view}
              :props {:cell-factory {:fx/cell-type fx.tree-cell/lifecycle
-                                    :describe variable-tree/describe-variables-cell}}}})
+                                    :describe describe-variables-cell}}}})
 
 (g/defnk produce-debugger-sidebar-panes
   [debug-session suspension-state call-stack-view variables-view localization]
@@ -183,15 +189,15 @@
                              (assoc :type (if (zero? i) :current-line :current-frame)))))
           frames)))
 
-(g/defnk produce-suspension-variables
+(g/defnk produce-suspension-frame
   [suspension-state debug-session selected-frame-index]
   (when-some [frames (:stack suspension-state)]
     (let [frame-index (or selected-frame-index 0)]
       (when-some [frame (nth frames frame-index nil)]
-        (-> frame
-            (select-keys [:file :locals :upvalues])
-            (assoc :debug-session debug-session
-                   :frame-index frame-index))))))
+        {:file (:file frame)
+         :frame-id (:id frame)
+         :debug-session debug-session
+         :snapshot (:snapshot suspension-state)}))))
 
 (g/deftype History [String])
 
@@ -202,6 +208,7 @@
   (property state-changed-fn g/Any)
 
   (property debug-session g/Any)
+  (property pending-debugger-start g/Any)
   (property suspension-state g/Any)
   (property selected-frame-index g/Any)
 
@@ -220,12 +227,13 @@
   (output update-available-controls g/Any :cached update-available-controls!)
   (output update-call-stack g/Any :cached update-call-stack!)
   (output execution-locations g/Any :cached produce-execution-locations)
-  (output suspension-variables g/Any :cached produce-suspension-variables)
+  (output suspension-frame g/Any :cached produce-suspension-frame)
   (output debugger-sidebar-panes g/Any :cached produce-debugger-sidebar-panes))
 
 (defn- current-stack-frame
   [debug-view]
-  (-> ^ListView (g/node-value debug-view :call-stack-view) .getSelectionModel .getSelectedIndices first))
+  ;; Selection listeners run before JavaFX updates selectedItem.
+  (single (ui/selection (g/node-value debug-view :call-stack-view))))
 
 (defn- sanitize-eval-error [error-string]
   (let [error-line-pattern ":1: "
@@ -235,37 +243,23 @@
                           error-string)]
     (str "ERROR:EVAL: " displayed-error)))
 
-(defn- eval-result->lines [result]
-  (->> result
-       vals
-       (map mobdebug/lua-value->structure-string)
-       (string/join "\n")
-       string/split-lines))
-
 (defn- on-eval-input
   [debug-view code]
-  (when-some [debug-session (g/node-value debug-view :debug-session)]
+  (when-let [debug-session (g/node-value debug-view :debug-session)]
     (let [frame (current-stack-frame debug-view)]
-      (assert (= :suspended (mobdebug/state debug-session)))
       (console/append-console-entry! :eval-expression code)
-      (future
-        (let [ret (mobdebug/exec debug-session code frame)]
-          (cond
-            (= :bad-request (:error ret))
-            (console/append-console-entry! :eval-error "Bad request")
-
-            (= :not-suspended (:error ret))
-            (console/append-console-entry! :eval-error "Debugger is not suspended")
-
-            (string? (:error ret))
-            (console/append-console-entry! :eval-error (sanitize-eval-error (:error ret)))
-
-            (:result ret)
-            (doseq [line (eval-result->lines (:result ret))]
-              (console/append-console-entry! :eval-result line))
-
-            :else
-            (console/append-console-entry! :eval-error (str ret))))))))
+      (future/io
+        (try
+          (let [snapshot (dap/suspension @debug-session)
+                result (dap/evaluate! debug-session (:id frame) code)
+                output (dap/evaluation-result->string debug-session snapshot result)]
+            (doseq [line (string/split-lines output)]
+              (console/append-console-entry! :eval-result line)))
+          (catch Throwable e
+            (console/append-console-entry! :eval-error
+                                           (sanitize-eval-error
+                                             (or (ex-message e)
+                                                 (.getSimpleName (class e)))))))))))
 
 (defn- setup-tool-bar!
   [^Parent console-tool-bar]
@@ -279,6 +273,14 @@
     (ui/bind-action! step-out-debugger-button :debugger.step-out)
     (ui/bind-action! step-over-debugger-button :debugger.step-over)
     (ui/bind-action! stop-debugger-button :debugger.stop)))
+
+(defn- load-frame-variables!
+  [debug-view]
+  (let [debug-session (g/node-value debug-view :debug-session)
+        frame (current-stack-frame debug-view)
+        snapshot (when debug-session (dap/suspension @debug-session))
+        variables-view (g/node-value debug-view :variables-view)]
+    (debugger-variables/show-frame! variables-view debug-session snapshot (:id frame))))
 
 (defn- switch-text! [^TextField text-field text]
   (doto text-field
@@ -359,12 +361,12 @@
 
 (defn setup-prompt-field! [debug-view ^TextField text-field]
   (.addEventFilter text-field KeyEvent/KEY_PRESSED
-                   (ui/event-handler e
-                     (condp = (.getCode ^KeyEvent e)
-                       KeyCode/ENTER (eval-input! text-field debug-view e)
-                       KeyCode/UP (prev-history-entry! text-field debug-view e)
-                       KeyCode/DOWN (next-history-entry! text-field debug-view e)
-                       nil))))
+    (ui/event-handler e
+      (condp = (.getCode ^KeyEvent e)
+        KeyCode/ENTER (eval-input! text-field debug-view e)
+        KeyCode/UP (prev-history-entry! text-field debug-view e)
+        KeyCode/DOWN (next-history-entry! text-field debug-view e)
+        nil))))
 
 (defn- setup-controls!
   [debug-view ^Parent console-grid-pane ^ListView call-stack-view ^TreeView variables-view]
@@ -379,20 +381,17 @@
     (setup-prompt-field! debug-view debugger-prompt-field))
 
   (ui/observe-selection call-stack-view
-                        (fn [node selected-frames]
-                          (let [selected-frame (single selected-frames)]
-                            (let [{:keys [file line]} selected-frame]
-                              (when (and file line)
-                                (let [open-resource-fn (g/node-value debug-view :open-resource-fn)]
-                                  (open-resource-fn file line))))
+                        (fn on-call-stack-selection-changed [_ selected-frames]
+                          (let [{:keys [file line]} (single selected-frames)]
+                            (when (and file line (pos? (long line)))
+                              (let [open-resource-fn (g/node-value debug-view :open-resource-fn)]
+                                (open-resource-fn file line)))
                             (g/transact
                               {:undoable false}
                               (g/set-property debug-view :selected-frame-index
-                                              (when selected-frame
+                                              (when (single selected-frames)
                                                 (first (.getSelectedIndices (.getSelectionModel call-stack-view))))))
-                            (.setRoot variables-view (variable-tree/make-variables-tree-item
-                                                       (:locals selected-frame)
-                                                       (:upvalues selected-frame))))))
+                            (load-frame-variables! debug-view))))
 
   ;; expose to view node
   (g/transact
@@ -423,47 +422,38 @@
         (filter :enabled)
         (g/node-value project :breakpoints)))
 
-(defn- set-breakpoint!
-  [debug-session {:keys [resource row condition] :as _breakpoint}]
-  (when-some [path (resource/proj-path resource)]
-    (mobdebug/set-breakpoint! debug-session path (inc row) condition)))
-
-(defn- remove-breakpoint!
-  [debug-session {:keys [resource row] :as _breakpoint}]
-  (when-some [path (resource/proj-path resource)]
-    (mobdebug/remove-breakpoint! debug-session path (inc row))))
-
-(defn- update-breakpoints!
-  ([debug-session breakpoints]
-   (update-breakpoints! debug-session #{} breakpoints))
-  ([debug-session old new]
-   (let [added (set/difference new old)
-         removed (set/difference old new)]
-     (when (or (seq added) (seq removed))
-       (mobdebug/with-suspended-session debug-session
-         (fn [debug-session]
-           (run! #(remove-breakpoint! debug-session %) removed)
-           (run! #(set-breakpoint! debug-session %) added)))))))
+(defn- breakpoints-by-path [breakpoints]
+  (->> breakpoints
+       (coll/sort-by (coll/pair-fn #(resource/proj-path (:resource %)) :row))
+       (eduction
+         (keep (fn [{:keys [resource row condition]}]
+                 (when-let [path (resource/proj-path resource)]
+                   (coll/pair path
+                              (cond-> {:line (inc (long row))}
+                                (not (string/blank? condition))
+                                (assoc :condition condition)))))))
+       (iutil/group-into {} [] key val)))
 
 (defn- make-update-timer
   [project debug-view]
-  (let [state   (volatile! {})
-        tick-fn (fn [timer _ _]
-                  (when-not (ui/ui-disabled?)
-                    ;; if we don't have a debug session going on, there is no point in pulling
-                    ;; project/breakpoints or updating the "last breakpoints" state.
-                    (when-some [debug-session (g/node-value debug-view :debug-session)]
-                      (let [breakpoints (collect-enabled-breakpoints project)]
-                        (update-breakpoints! debug-session (:breakpoints @state) breakpoints)
-                        (vreset! state {:breakpoints breakpoints})))))]
-    (ui/->timer 4 "debugger-update-timer" tick-fn)))
+  (let [snapshot (volatile! nil)]
+    (ui/->timer
+      4 "debugger-update-timer"
+      (fn on-update-timer [_timer _ _]
+        (when-not (ui/ui-disabled?)
+          (when-let [debug-session (g/node-value debug-view :debug-session)]
+            (let [breakpoints (collect-enabled-breakpoints project)
+                  current [debug-session breakpoints]]
+              (when-not (= current @snapshot)
+                (vreset! snapshot current)
+                (dap/set-breakpoints! debug-session (breakpoints-by-path breakpoints))))))))))
 
 (defn- setup-view! [debug-view app-view]
   (g/transact
     {:undoable false}
     [(g/connect app-view :keymap debug-view :keymap)
      (g/connect debug-view :execution-locations app-view :debugger-execution-locations)
-     (g/connect debug-view :suspension-variables app-view :debugger-suspension-variables)
+     (g/connect debug-view :suspension-frame app-view :debugger-suspension-frame)
      (g/connect debug-view :debugger-sidebar-panes app-view :debugger-sidebar-panes)])
   debug-view)
 
@@ -472,10 +462,7 @@
   (let [console-grid-pane (.lookup root "#console-grid-pane")
         call-stack-view (doto (ListView.)
                           (.setId "debugger-call-stack"))
-        variables-view (doto (TreeView.)
-                         (.setId "debugger-variables")
-                         (ui/customize-tree-view! {:double-click-expand true})
-                         (.setShowRoot false))
+        variables-view (debugger-variables/make-view!)
         view-id (first
                   (g/tx-nodes-added
                     (g/transact
@@ -495,64 +482,132 @@
     (state-changed-fn attention?)))
 
 (defn- update-suspension-state!
-  [debug-view debug-session]
-  (let [stack (mobdebug/stack debug-session)]
-    (g/transact
-      {:undoable false}
-      (g/set-property debug-view :suspension-state {:stack (:stack stack)}))))
+  [debug-view debug-session snapshot]
+  (future/io
+    (try
+      (let [stack (dap/stack debug-session snapshot)]
+        (ui/run-later
+          (when (and (identical? debug-session (g/node-value debug-view :debug-session))
+                     snapshot
+                     (= snapshot (dap/suspension @debug-session)))
+            (g/transact
+              {:undoable false}
+              (g/set-properties debug-view
+                :suspension-state {:stack stack :snapshot snapshot}
+                :selected-frame-index nil))
+            (state-changed! debug-view true))))
+      (catch Exception exception
+        (when (= snapshot (dap/suspension @debug-session))
+          (console/append-console-entry! :eval-error (ex-message exception)))))))
 
 (defn- make-debugger-callbacks
   [debug-view]
-  {:on-suspended (fn [debug-session _suspend-event]
-                   (ui/run-later
-                     (update-suspension-state! debug-view debug-session)
-                     (state-changed! debug-view true)))
-   :on-resumed   (fn [_debug-session]
-                   (ui/run-later
-                     (g/transact
-                       {:undoable false}
-                       (g/set-property debug-view :suspension-state nil))
-                     (state-changed! debug-view false)))})
+  {:on-connected
+   (fn on-connected [debug-session _snapshot]
+     (when (identical? debug-session (g/node-value debug-view :debug-session))
+       (state-changed! debug-view true)))
 
-(def ^:private mobdebug-port 8172)
+   :on-suspended
+   (fn on-suspended [debug-session snapshot _event]
+     (update-suspension-state! debug-view debug-session
+                               (dap/suspension snapshot)))
+
+   :on-resumed
+   (fn on-resumed [debug-session _snapshot]
+     (when (and (identical? debug-session (g/node-value debug-view :debug-session))
+                (= :running (dap/status debug-session)))
+       (g/transact
+         {:undoable false}
+         (g/set-property debug-view :suspension-state nil))
+       (state-changed! debug-view false)))
+
+   :on-invalidated
+   (fn on-invalidated [debug-session _snapshot _event]
+     (when (identical? debug-session (g/node-value debug-view :debug-session))
+       (load-frame-variables! debug-view)))
+
+   :on-output
+   (fn on-output [_debug-session _snapshot {:keys [output category]}]
+     (doseq [line (string/split-lines output)]
+       (console/append-console-entry! (if (= "stderr" category) :eval-error :eval-result) line)))
+
+   :on-closed
+   (fn on-closed [debug-session _snapshot]
+     ;; A late close from an old connection must not clear a new one.
+     (when (identical? debug-session (g/node-value debug-view :debug-session))
+       (g/transact
+         {:undoable false}
+         (g/set-properties debug-view :debug-session nil :suspension-state nil))
+       (state-changed! debug-view false)))})
 
 (defn show-connect-failed-info! [^Exception exception workspace]
-  (ui/run-later
-    (let [error-text (or (.getMessage exception) (.getSimpleName (class exception)))
-          log-text (str error-text "\n\nCheck that the game is running and is reachable over the network.")]
-      (log/error :msg log-text :exception exception)
-      (notifications/show!
-        (workspace/notifications workspace)
-        {:type :error
-         :id ::debugger-connection-error
-         :message (localization/message "notification.debug-view.connect-failed.error" {"error" error-text})}))))
+  (assert (ui/on-ui-thread?))
+  (let [error-text (or (.getMessage exception) (.getSimpleName (class exception)))
+        log-text (str error-text "\n\nCheck that the game is running and is reachable over the network.")]
+    (log/error :msg log-text :exception exception)
+    (notifications/show!
+      (workspace/notifications workspace)
+      {:type :error
+       :id ::debugger-connection-error
+       :message (localization/message "notification.debug-view.connect-failed.error" {"error" error-text})})))
+
+(defn- latest-target [target]
+  (or (coll/first-where #(= (:id target) (:id %)) (targets/all-launched-targets))
+      target))
+
+(defn- connect-debugger!
+  [debug-view project target stop-on-entry]
+  (let [workspace (project/workspace project)
+        resolve-port
+        (fn resolve-port []
+          (let [target (latest-target target)]
+            (or (:debugger-port target)
+                (when (targets/remote-target? target)
+                  (engine/debugger-port target)))))
+
+        session
+        (dap/connect! (:address target "localhost")
+                      resolve-port
+                      (.getAbsolutePath (workspace/project-directory workspace))
+                      :target target
+                      :stop-on-entry stop-on-entry
+                      :breakpoints (breakpoints-by-path (collect-enabled-breakpoints project))
+                      :on-error (fn on-error [session _snapshot exception]
+                                  (when (identical? session (g/node-value debug-view :debug-session))
+                                    (show-connect-failed-info! exception workspace)))
+                      (make-debugger-callbacks debug-view))]
+    (g/transact
+      {:undoable false}
+      (g/set-properties debug-view
+        :debug-session session
+        :pending-debugger-start nil
+        :suspension-state nil))
+    (state-changed! debug-view false)))
 
 (defn start-debugger!
-  [debug-view project target-address instance-index]
-  (let [debugger-port (+ mobdebug-port instance-index)]
-    (mobdebug/connect! target-address debugger-port
-                       (fn [debug-session]
-                         (ui/run-now
-                           (g/transact
-                             {:undoable false}
-                             (g/update-property debug-view :debug-session
-                                                (fn [old new]
-                                                  (when old (mobdebug/close! old))
-                                                  new)
-                                                debug-session))
-                           (update-breakpoints! debug-session (collect-enabled-breakpoints project))
-                           (mobdebug/run! debug-session (make-debugger-callbacks debug-view))
-                           (state-changed! debug-view true)))
-                       (fn [_debug-session]
-                         (ui/run-now
-                           (g/transact
-                             {:undoable false}
-                             (g/set-properties debug-view
-                               :debug-session nil
-                               :suspension-state nil))
-                           (state-changed! debug-view false)))
-                       (fn [exception]
-                         (show-connect-failed-info! exception (project/workspace project))))))
+  [debug-view project target stop-on-entry]
+  (ui/run-now
+    (let [old (g/node-value debug-view :debug-session)]
+      (if-not old
+        (connect-debugger! debug-view project target stop-on-entry)
+        (let [pending (Object.)]
+          (g/transact
+            {:undoable false}
+            (g/set-property debug-view :pending-debugger-start pending))
+          (future/io
+            (try
+              (dap/close! old)
+              (ui/run-now
+                ;; A newer start or a detach can supersede this delayed close.
+                (when (identical? pending (g/node-value debug-view :pending-debugger-start))
+                  (connect-debugger! debug-view project target stop-on-entry)))
+              (catch Exception exception
+                (ui/run-now
+                  (when (identical? pending (g/node-value debug-view :pending-debugger-start))
+                    (g/transact
+                      {:undoable false}
+                      (g/set-property debug-view :pending-debugger-start nil))
+                    (show-connect-failed-info! exception (project/workspace project))))))))))))
 
 (defn current-session
   ([debug-view]
@@ -579,17 +634,20 @@
     false))
 
 (def ^:private debugger-init-script "/_defold/debugger/start.lua")
+(def ^:private debugger-remote-init-script "/_defold/debugger/start_remote.lua")
 
 (defn build-targets
   [project evaluation-context]
-  (let [start-script (project/get-resource-node project debugger-init-script evaluation-context)]
-    (g/node-value start-script :build-targets evaluation-context)))
+  (into []
+        (mapcat (fn [path]
+                  (let [start-script (project/get-resource-node project path evaluation-context)]
+                    (g/node-value start-script :build-targets evaluation-context))))
+        [debugger-init-script debugger-remote-init-script]))
 
 (defn- built-lua-module
   [build-artifacts path]
-  (let [build-artifact (->> build-artifacts
-                            (filter #(= (some-> % :resource :resource resource/proj-path) path))
-                            (first))]
+  (let [build-artifact (coll/first-where #(= (some-> % :resource :resource resource/proj-path) path)
+                                         build-artifacts)]
     (some->> build-artifact
              :resource
              io/file
@@ -599,67 +657,100 @@
 
 (defn attach!
   [debug-view project target build-artifacts]
-  (let [target-address (:address target "localhost")
-        target-port (+ mobdebug-port (:instance-index target 0))
-        lua-module (built-lua-module build-artifacts debugger-init-script)]
+  (let [launched (targets/launched-target? target)
+        lua-module
+        (built-lua-module build-artifacts
+                          (if launched
+                            debugger-init-script
+                            debugger-remote-init-script))]
     (assert lua-module)
-    (let [attach-successful? (try
-                               (engine/run-script! target lua-module)
-                               true
-                               (catch Exception exception
-                                 (show-connect-failed-info! exception (project/workspace project))
-                                 false))]
-      (when attach-successful?
-        (start-debugger! debug-view project target-address (:instance-index target 0))))))
+    (let [attach-successful
+          (try
+            (engine/run-script! target lua-module)
+            true
+            (catch Exception exception
+              (show-connect-failed-info! exception (project/workspace project))
+              false))]
+      (when attach-successful
+        (start-debugger! debug-view project target true)))))
 
 (defn detach!
   [debug-view]
-  (when-some [debug-session (current-session debug-view)]
-    (mobdebug/done! debug-session)))
+  (ui/run-now
+    (let [pending-start (g/node-value debug-view :pending-debugger-start)]
+      (g/transact
+        {:undoable false}
+        (g/set-property debug-view :pending-debugger-start nil))
+      (when-let [debug-session (current-session debug-view)]
+        (future/io
+          ;; A pending replacement already closes this session; just wait for
+          ;; it.
+          (if pending-start
+            (dap/close! debug-session)
+            (dap/disconnect! debug-session)))))))
+
+(defn- control-debugger! [debug-view command]
+  (let [session (current-session debug-view)]
+    (future/io
+      (try
+        (dap/control! session command)
+        (catch Exception exception
+          (console/append-console-entry! :eval-error (ex-message exception)))))))
 
 (handler/defhandler :debugger.break :global
   (enabled? [debug-view evaluation-context]
-            (= :running (some-> (current-session debug-view evaluation-context) mobdebug/state)))
-  (run [debug-view] (mobdebug/suspend! (current-session debug-view))))
+    (= :running (some-> (current-session debug-view evaluation-context) dap/status)))
+  (run [debug-view] (control-debugger! debug-view "pause")))
 
 (handler/defhandler :debugger.continue :global
   ;; NOTE: Shares a shortcut with :app-view/start-debugger.
   ;; Only one of them can be active at a time. This creates the impression that
   ;; there is a single menu item whose label changes in various states.
   (active? [debug-view evaluation-context]
-           (debugging? debug-view evaluation-context))
+    (debugging? debug-view evaluation-context))
   (enabled? [debug-view evaluation-context]
-            (= :suspended (some-> (current-session debug-view evaluation-context) mobdebug/state)))
-  (run [debug-view] (mobdebug/run! (current-session debug-view)
-                                   (make-debugger-callbacks debug-view))))
+    (= :suspended (some-> (current-session debug-view evaluation-context) dap/status)))
+  (run [debug-view] (control-debugger! debug-view "continue")))
 
 (handler/defhandler :debugger.step-over :global
   (enabled? [debug-view evaluation-context]
-            (= :suspended (some-> (current-session debug-view evaluation-context) mobdebug/state)))
-  (run [debug-view] (mobdebug/step-over! (current-session debug-view)
-                                         (make-debugger-callbacks debug-view))))
+    (= :suspended (some-> (current-session debug-view evaluation-context) dap/status)))
+  (run [debug-view] (control-debugger! debug-view "next")))
 
 (handler/defhandler :debugger.step-into :global
   (enabled? [debug-view evaluation-context]
-            (= :suspended (some-> (current-session debug-view evaluation-context) mobdebug/state)))
-  (run [debug-view] (mobdebug/step-into! (current-session debug-view)
-                                         (make-debugger-callbacks debug-view))))
+    (= :suspended (some-> (current-session debug-view evaluation-context) dap/status)))
+  (run [debug-view] (control-debugger! debug-view "stepIn")))
 
 (handler/defhandler :debugger.step-out :global
   (enabled? [debug-view evaluation-context]
-            (= :suspended (some-> (current-session debug-view evaluation-context) mobdebug/state)))
-  (run [debug-view] (mobdebug/step-out! (current-session debug-view)
-                                        (make-debugger-callbacks debug-view))))
+    (= :suspended (some-> (current-session debug-view evaluation-context) dap/status)))
+  (run [debug-view] (control-debugger! debug-view "stepOut")))
 
 (handler/defhandler :debugger.detach :global
   (enabled? [debug-view evaluation-context]
-            (current-session debug-view evaluation-context))
-  (run [debug-view] (mobdebug/done! (current-session debug-view))))
+    (current-session debug-view evaluation-context))
+  (run [debug-view]
+    (detach! debug-view)))
 
 (handler/defhandler :debugger.stop :global
   (enabled? [debug-view evaluation-context]
-            (current-session debug-view evaluation-context))
-  (run [debug-view] (mobdebug/exit! (current-session debug-view))))
+    (current-session debug-view evaluation-context))
+  (run [debug-view]
+    (let [session (current-session debug-view)
+          target (latest-target (:target @session))]
+      (g/transact
+        {:undoable false}
+        (g/set-property debug-view :pending-debugger-start nil))
+      (future/io
+        ;; The in-process adapter only detaches. Resume Lua before asking the
+        ;; engine service to exit so a paused engine can process the request.
+        (try
+          (dap/disconnect! session)
+          (finally
+            (if (targets/launched-target? target)
+              (targets/kill-launched-target! target)
+              (engine/exit! target 0))))))))
 
 (defn- simulate-rotated-device? [prefs]
   (prefs/get prefs [:run :simulate-rotated-device]))
@@ -903,19 +994,20 @@
       (= user-data (prefs/get prefs [:run :simulated-resolution])))))
 
 (handler/defhandler :run.reset-resolution :global
-  (enabled? [prefs] (prefs/get prefs [:run :simulated-resolution]))
-  (run [project prefs]
-       (prefs/set! prefs [:run :simulated-resolution] nil)
-       (prefs/set! prefs [:run :simulate-rotated-device] false)
-       (let [project-settings-data (project-settings-screen-data project)]
-         (change-resolution! prefs (:width project-settings-data) (:height project-settings-data)))))
+  (enabled? [project] project)
+  (run [project workspace prefs]
+    (engine/reset-window-size! (workspace/project-directory workspace))
+    (prefs/set! prefs [:run :simulated-resolution] nil)
+    (prefs/set! prefs [:run :simulate-rotated-device] false)
+    (let [project-settings-data (project-settings-screen-data project)]
+      (change-resolution! prefs (:width project-settings-data) (:height project-settings-data)))))
 
 (handler/defhandler :run.toggle-device-rotated :global
   (run [project app-view prefs build-errors-view selection user-data workspace]
-       (prefs/set! prefs [:run :simulate-rotated-device] (not (simulate-rotated-device? prefs)))
-       (let [data (prefs/get prefs [:run :simulated-resolution])]
-         (when data
-           (change-resolution! prefs (:width data) (:height data)))))
+    (prefs/set! prefs [:run :simulate-rotated-device] (not (simulate-rotated-device? prefs)))
+    (let [data (prefs/get prefs [:run :simulated-resolution])]
+      (when data
+        (change-resolution! prefs (:width data) (:height data)))))
   (state [app-view user-data prefs workspace] (simulate-rotated-device? prefs)))
 
 (handler/defhandler :private/disabled-menu-label :global

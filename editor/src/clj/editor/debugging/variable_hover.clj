@@ -13,95 +13,143 @@
 ;; specific language governing permissions and limitations under the License.
 
 (ns editor.debugging.variable-hover
-  "Resolves and renders the value of an identifier or dotted identifier chain
-  (e.g. \"self.field\") hovered in the code editor while the debugger is
-  suspended, and builds a hoverable region for it. Walking a LuaStructure
-  value can fetch unserialized content from the debugger, so callers run
-  these functions off the JavaFX thread."
+  "Debugger values of expressions hovered in the code editor.
+
+  Resolves an identifier or dotted identifier chain (e.g. \"self.field\")
+  hovered while the debugger is suspended, and builds a hoverable region for
+  it. Values come from the debug adapter's hover context, which reads
+  variables and raw table entries without running Lua. Expressions the hover
+  context rejects, such as fields of userdata or fields reached through
+  __index, are evaluated in the watch context. Resolution performs blocking
+  debugger requests, so callers run these functions off the JavaFX thread."
   (:require [clojure.string :as string]
             [editor.code.data :as data]
-            [editor.debugging.mobdebug :as mobdebug]))
+            [editor.debugging.dap :as dap]
+            [util.coll :as coll]))
 
 (set! *warn-on-reflection* true)
-
-(def ^:private undefined
-  "Sentinel value distinguishing a missing key from one whose value is nil."
-  (Object.))
 
 (def ^:private max-hover-lines 40)
 (def ^:private max-hover-line-length 200)
 
-(defn resolve-value
-  "Resolves `expr-text` (e.g. \"self.field\") against `suspension-variables`,
-  a map of the shape {:file .. :locals .. :upvalues ..} produced from the top
-  stack frame of a suspended debug session. The head segment is looked up by
-  string key in :locals, then :upvalues; each remaining '.'-separated segment
-  is then walked with `get`, which both plain Clojure maps and
-  `editor.debugging.mobdebug/LuaStructure` support.
+(defn expandable?
+  "Return true when the variable refers to a table the debugger can expand.
 
-  Returns {:value v} when the full chain resolves, where `v` may itself be
-  nil (a Lua variable holding nil), or nil when any segment along the chain
-  does not resolve."
-  [suspension-variables expr-text]
-  (let [[head & segments] (string/split expr-text #"\.")
-        locals (:locals suspension-variables)
-        upvalues (:upvalues suspension-variables)]
-    (loop [value (get locals head (get upvalues head undefined))
-           segments segments]
-      (cond
-        (identical? undefined value)
-        nil
-
-        (empty? segments)
-        {:value value}
-
-        (nil? value)
-        nil
-
-        :else
-        (recur (get value (first segments) undefined) (next segments))))))
+  `variable` is a map with :variablesReference."
+  [variable]
+  (pos? (long (or (:variablesReference variable) 0))))
 
 (defn render-value
+  "Return hover text for `expr-text` holding `value`.
+
+  `value` is the adapter's display string."
   [expr-text value]
-  (str expr-text " = " (mobdebug/lua-value->structure-string value)))
+  (str expr-text " = " value))
 
 (defn truncate-hover-text
-  "Caps `s` to `max-hover-lines` lines of at most `max-hover-line-length`
+  "Cap `s` to a bounded number of lines of bounded length.
+
+  Keeps at most `max-hover-lines` lines of at most `max-hover-line-length`
   characters each, appending an ellipsis where content was cut."
   [s]
   (let [lines (string/split-lines s)
         truncated-lines? (> (count lines) max-hover-lines)
-        capped-lines (cond-> (into [] (take max-hover-lines) lines)
-                       truncated-lines? (conj "..."))]
+
+        capped-lines
+        (cond-> (coll/into-> lines [] (take max-hover-lines))
+          truncated-lines? (conj "..."))]
     (->> capped-lines
          (map (fn [line]
                 (if (> (count line) max-hover-line-length)
                   (str (subs line 0 max-hover-line-length) "...")
                   line)))
-         (string/join "\n"))))
+         (coll/join-to-string "\n"))))
+
+(defn- evaluate [{:keys [debug-session snapshot frame-id]} expr-text]
+  (try
+    (dap/hover debug-session snapshot frame-id expr-text)
+    (catch Exception _
+      (try
+        (dap/watch debug-session snapshot frame-id expr-text)
+        (catch Exception _
+          nil)))))
+
+(defn resolve-variable
+  "Resolve `expr-text` in the frame described by `suspension-frame`.
+
+  `suspension-frame` is a map of :debug-session, :snapshot and :frame-id.
+  Returns a variable map with :name (the expression text), :value (the
+  adapter's display string), :variablesReference and, for expandable values,
+  :children holding the first level of table entries. Returns nil when the
+  suspension is stale or the expression does not evaluate.
+
+  Blocks; call off the UI thread."
+  [{:keys [debug-session snapshot] :as suspension-frame} expr-text]
+  (when-some [result (evaluate suspension-frame expr-text)]
+    (let [variable
+          {:name expr-text
+           :value (:result result)
+           :type (:type result)
+           :variablesReference (or (:variablesReference result) 0)}]
+      (if-not (expandable? variable)
+        variable
+        (when-some [children
+                    (try
+                      (dap/variables debug-session snapshot (:variablesReference variable))
+                      (catch Exception _
+                        nil))]
+          (assoc variable :children (vec children)))))))
+
+(defn- display-value [variable]
+  (if (and (expandable? variable)
+           (coll/empty? (:children variable)))
+    "{}"
+    (:value variable)))
 
 (defn evaluated-region
-  "Returns a hoverable :debug-variable region presenting `value` as the debug
-  value of the identifier expression `expr-text` spanning `cursor-range`."
-  [expr-text value cursor-range]
+  "Return a hoverable :debug-variable region presenting `variable`.
+
+  `variable` is a map returned by `resolve-variable`, shown over
+  `cursor-range`. The region keeps the session, snapshot and frame id of
+  `suspension-frame`, so the popup can expand nested tables in the same
+  suspension and the editor can drop the region once that frame is no
+  longer the one being inspected."
+  [suspension-frame variable cursor-range]
   (data/map->CursorRange
     {:from (:from cursor-range)
      :to (:to cursor-range)
      :type :debug-variable
      :hoverable true
-     :expr-text expr-text
-     :value value
+     :expr-text (:name variable)
+     :variable variable
+     :suspension-frame (select-keys suspension-frame [:debug-session :snapshot :frame-id])
      :content {:type :plaintext
-               :value (truncate-hover-text (render-value expr-text value))}}))
+               :value (truncate-hover-text (render-value (:name variable) (display-value variable)))}}))
+
+(defn same-frame?
+  "Return true when two suspension frame maps denote the same frame.
+
+  Compares the session by identity, then the snapshot and frame id."
+  [a b]
+  (and (some? a)
+       (some? b)
+       (identical? (:debug-session a) (:debug-session b))
+       (= (:snapshot a) (:snapshot b))
+       (= (:frame-id a) (:frame-id b))))
 
 (defn variable-hover-region
-  "Returns a hoverable region for the debug value of `expr`, an identifier
-  expression from `editor.code.data/identifier-expression-at-cursor`, or nil
-  when the expression does not resolve or `proj-path` is not the file
-  execution is suspended in."
-  [suspension-variables proj-path expr]
-  (when (some? suspension-variables)
-    (when (= proj-path (:file suspension-variables))
-      (when-some [{:keys [text cursor-range]} expr]
-        (when-some [{:keys [value]} (resolve-value suspension-variables text)]
-          (evaluated-region text value cursor-range))))))
+  "Return a hoverable region for the debug value of `expr`, or nil.
+
+  `expr` is an identifier expression from
+  `editor.code.data/identifier-expression-at-cursor`. Returns nil when the
+  expression does not resolve or `proj-path` is not the file of the
+  suspended frame.
+
+  Blocks; call off the UI thread."
+  [suspension-frame proj-path expr]
+  (when (and (some? suspension-frame)
+             (some? proj-path)
+             (= proj-path (:file suspension-frame)))
+    (when-some [{:keys [text cursor-range]} expr]
+      (when-some [variable (resolve-variable suspension-frame text)]
+        (evaluated-region suspension-frame variable cursor-range)))))

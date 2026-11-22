@@ -308,8 +308,8 @@
 (defn collect-controls [^Parent root keys]
   (let [controls (zipmap (map keyword keys) (map #(lookup-by-id root %) keys))
         missing (->> controls
-                  (filter (fn [[k v]] (when (nil? v) k)))
-                  (map first))]
+                     (filter (fn [[k v]] (when (nil? v) k)))
+                     (map first))]
     (when (seq missing)
       (throw (Exception. (format "controls %s are missing" (string/join ", " (map (comp str name) missing))))))
     controls))
@@ -650,11 +650,22 @@
   we check if the focus owner is below a deselected tab and if so return nil."
   ^Node [^Scene scene]
   (when-some [focus-owner (.getFocusOwner scene)]
-    (if-some [owning-tab (owning-tab focus-owner)]
-      (when-some [selected-tab-in-owning-tab-pane (some-> owning-tab .getTabPane selected-tab)]
-        (when (identical? owning-tab selected-tab-in-owning-tab-pane)
-          focus-owner))
-      focus-owner)))
+    ;; NOTE: We need to check if .getScene returns nil. In certain scenarios,
+    ;; like the notification popup where you click on a button that is
+    ;; immediately removed from the scene, there is a moment where JavaFX has
+    ;; cleared the focus-owner's scene property while still holding onto the
+    ;; current focus owner, which in the notification's case is the button.
+    ;; Because we walk up from the currently focused node to collect menu items
+    ;; for the top menu bar, we were returning the button but eventually got
+    ;; nil, so no menu items were collected and the menu bar would disappear
+    ;; until another action was taken that would restore focus to the main
+    ;; scene.
+    (when (identical? scene (.getScene focus-owner))
+      (if-some [owning-tab (owning-tab focus-owner)]
+        (when-some [selected-tab-in-owning-tab-pane (some-> owning-tab .getTabPane selected-tab)]
+          (when (identical? owning-tab selected-tab-in-owning-tab-pane)
+            focus-owner))
+        focus-owner))))
 
 (defn- ensure-some-focus-owner! [^Window window]
   (run-later
@@ -738,7 +749,7 @@
     root))
 
 (defn- empty-svg []
-    {:tag :svg, :attrs nil, :content [{ :tag :path, :attrs {:d "M0,0"}, :content nil}]})
+  {:tag :svg, :attrs nil, :content [{:tag :path, :attrs {:d "M0,0"}, :content nil}]})
 
 (defn- load-svg-xml [path]
   (try
@@ -1149,7 +1160,8 @@
                                (fn path-fn [^TreeItem item]
                                  (vec (rseq (coll/into-> (iterate TreeItem/.getParent item) []
                                               (take-while some?)
-                                              (map tree-item-id-fn)))))))
+                                              (map tree-item-id-fn)))))
+                               identity))
         root-paths (reduce-kv
                      (fn [root-paths path _]
                        (if (coll/any? #(util/seq-starts-with? path %) root-paths)
@@ -1233,7 +1245,9 @@
       (let [speed (* max-speed (/ (- view-y (- height scroll-zone)) scroll-zone))]
         (scroll-tree-view-by-pixels! tree-view speed)))))
 
-(defn- custom-tree-view-key-pressed! [^KeyEvent event]
+(defn custom-tree-view-key-pressed!
+  "Redirect unmodified Space presses to the scene root for editor shortcuts."
+  [^KeyEvent event]
   ;; The TreeView control consumes Space key presses internally and does
   ;; something weird and undesirable to the selection. Instead, we consume and
   ;; redirect the keypress to the Scene root so that we can use the Space key
@@ -1250,7 +1264,9 @@
             (.consume event)
             (.fireEvent scene-root redirected-event)))))))
 
-(defn- custom-tree-view-mouse-pressed! [^MouseEvent event]
+(defn custom-tree-view-mouse-pressed!
+  "Toggle disclosure arrows, recursively toggling loaded descendants on Alt-click."
+  [^MouseEvent event]
   (when (= MouseButton/PRIMARY (.getButton event))
     (let [target (.getTarget event)]
       ;; Did the user click on a tree cell?
@@ -1266,7 +1282,9 @@
               (let [new-expanded-state (not (.isExpanded tree-item))]
                 (if-not (.isAltDown event)
                   (.setExpanded tree-item new-expanded-state)
-                  (doseq [^TreeItem tree-item (tree-item-seq tree-item)]
+                  (doseq [^TreeItem tree-item (tree-item-seq tree-item)
+                          :when (or (not new-expanded-state)
+                                    (not (.isLeaf tree-item)))]
                     (.setExpanded tree-item new-expanded-state)))))))))))
 
 (def ^:private custom-tree-view-key-pressed-event-filter
@@ -1551,10 +1569,10 @@
                                                     (localization label))
                                        :cell-fn (fn [{:keys [label icon]} localization]
                                                   (cond-> {:text (localization label)}
-                                                          icon
-                                                          (assoc :graphic {:fx/type image-icon
-                                                                           :path icon
-                                                                           :size 16.0})))}
+                                                    icon
+                                                    (assoc :graphic {:fx/type image-icon
+                                                                     :path icon
+                                                                     :size 16.0})))}
                                       command-contexts)
                                     first
                                     :user-data)]
@@ -1656,7 +1674,7 @@
       (when on-open
         (.setOnShowing menu (event-handler e (on-open))))
       (.setOnShown menu
-        (event-handler _ (install-disabled-menu-item-focus-filters!)))
+                   (event-handler _ (install-disabled-menu-item-focus-filters!)))
       (when icon
         (.setGraphic menu (icons/get-image-view icon 16)))
       (when style-classes
@@ -1753,9 +1771,9 @@
   [^Scene scene localization items command-contexts evaluation-context]
   (let [columns (:columns (meta items))
         items-by-category (-> (util/group-into {} []
-                                #(or (:category %)
-                                     (localization/message "resource.category.other"))
-                                items)
+                                               #(or (:category %)
+                                                    (localization/message "resource.category.other"))
+                                               items)
                               (update-vals #(localization/natural-sort-by-label @localization %)))]
     (fx/instance
       (fx/create-component
@@ -1929,14 +1947,14 @@
    (register-context-menu control menu-location false))
   ([^Control control menu-location focus]
    (.addEventHandler control ContextMenuEvent/CONTEXT_MENU_REQUESTED
-     (event-handler event
-       (when focus (.requestFocus control))
-       (show-context-menu! menu-location event)))))
+                     (event-handler event
+                       (when focus (.requestFocus control))
+                       (show-context-menu! menu-location event)))))
 
 (defn register-button-menu
   [^MenuButton menu-button menu-location]
   (.setOnShown menu-button
-    (event-handler _ (install-disabled-menu-item-focus-filters!)))
+               (event-handler _ (install-disabled-menu-item-focus-filters!)))
   (.setOnShowing
     menu-button
     (event-handler event
@@ -1962,9 +1980,9 @@
 
 (defn register-tab-pane-context-menu [^TabPane tab-pane menu-location]
   (.addEventHandler tab-pane ContextMenuEvent/CONTEXT_MENU_REQUESTED
-    (event-handler event
-      (when (event-targets-tab? event)
-        (show-context-menu! menu-location event)))))
+                    (event-handler event
+                      (when (event-targets-tab? event)
+                        (show-context-menu! menu-location event)))))
 
 (defn disable-menu-alt-key-mnemonic!
   "On Windows, the bare Alt KEY_PRESSED event causes the input focus to move to the menu bar.
@@ -1978,9 +1996,9 @@
 
 (defn register-menubar [^Scene scene menubar menu-id]
   ;; TODO: See comment below about top-level items. Should be enforced here
- (let [root (.getRoot scene)]
-   (let [desc (make-desc menubar menu-id)]
-     (user-data! root ::menubar desc))))
+  (let [root (.getRoot scene)]
+    (let [desc (make-desc menubar menu-id)]
+      (user-data! root ::menubar desc))))
 
 (defn run-command
   ([^Node node command]
@@ -2018,27 +2036,27 @@
    (bind-double-click! node command {}))
   ([^Node node command user-data]
    (.addEventFilter node MouseEvent/MOUSE_CLICKED
-                    (event-handler e
-                      (when (double-click-event? e)
-                        (run-command node command user-data false (fn [] (.consume e))))))))
+     (event-handler e
+       (when (double-click-event? e)
+         (run-command node command user-data false (fn [] (.consume e))))))))
 
 (defn bind-key! [^Node node acc f]
   (let [combo (KeyCombination/keyCombination acc)]
     (.addEventFilter node KeyEvent/KEY_PRESSED
-                     (event-handler event
-                                    (when (.match combo event)
-                                      (f)
-                                      (.consume event))))))
+      (event-handler event
+        (when (.match combo event)
+          (f)
+          (.consume event))))))
 
 (defn bind-keys! [^Node node key-bindings]
   (.addEventFilter node KeyEvent/KEY_PRESSED
     (event-handler event
-                   (let [code (.getCode ^KeyEvent event)]
-                     (when-let [binding (get key-bindings code)]
-                       (let [[command user-data] (if (vector? binding)
-                                                   binding
-                                                   [binding {}])]
-                         (run-command node command user-data true (fn [] (.consume event)))))))))
+      (let [code (.getCode ^KeyEvent event)]
+        (when-let [binding (get key-bindings code)]
+          (let [[command user-data] (if (vector? binding)
+                                      binding
+                                      [binding {}])]
+            (run-command node command user-data true (fn [] (.consume event)))))))))
 
 (defn bind-key-commands!
   "A more flexible version of bind-keys! that supports modifier keys. Accelerators are specified as strings, which are
@@ -2059,15 +2077,15 @@
                                          [combo binding])))
                                 bindings-by-acc)]
     (.addEventFilter node KeyEvent/KEY_PRESSED
-                     (event-handler event
-                                    (when-some [binding (some (fn [[^KeyCombination combo binding]]
-                                                                (when (.match combo event)
-                                                                  binding))
-                                                              bindings-by-combo)]
-                                      (let [[command user-data] (if (vector? binding)
-                                                                  binding
-                                                                  [binding {}])]
-                                        (run-command node command user-data true #(.consume event))))))))
+      (event-handler event
+        (when-some [binding (some (fn [[^KeyCombination combo binding]]
+                                    (when (.match combo event)
+                                      binding))
+                                  bindings-by-combo)]
+          (let [[command user-data] (if (vector? binding)
+                                      binding
+                                      [binding {}])]
+            (run-command node command user-data true #(.consume event))))))))
 
 ;;--------------------------------------------------------------------
 ;; menus
@@ -2307,7 +2325,7 @@
                     :args args
                     :value value
                     :child (fx.lifecycle/create fx.lifecycle/dynamic (assoc desc key value) opts)}
-                   child-instance-meta)))
+          child-instance-meta)))
     (advance [_ component {:keys [fn args key desc]} opts]
       (if (and (= (:fn component) fn)
                (= (:args component) args))
@@ -2442,9 +2460,9 @@
                       :style-class (cond-> ["button-group"] state (conj "active"))
                       :disable (not enabled)
                       :children [(assoc toolbar-item
-                                        :fx/type toolbar-button
-                                        :localization-state localization-state
-                                        :enabled true)
+                                   :fx/type toolbar-button
+                                   :localization-state localization-state
+                                   :enabled true)
                                  {:fx/type fx.button/lifecycle
                                   :id (some-> id name)
                                   :style-class ["button" "more-button"]
@@ -2453,8 +2471,8 @@
 
                    :else
                    (assoc toolbar-item
-                          :fx/type toolbar-button
-                          :localization-state localization-state)))))
+                     :fx/type toolbar-button
+                     :localization-state localization-state)))))
 
         toolbar-visible (and toolbar-visible (pos? (count children)))]
     {:fx/type ext-with-h-box-props
@@ -2476,15 +2494,15 @@
                     {:type :separator}
                     (when-let [handler-ctx (handler/active command command-contexts user-data evaluation-context)]
                       (assoc menu-item
-                             :type :item
-                             :label (or (handler/label handler-ctx evaluation-context) label)
-                             :tooltip (when tooltip
-                                        (localization/message "command.tooltip"
-                                                              {"command" tooltip
-                                                               "shortcut" (keymap/display-text keymap command "none")}))
-                             :enabled (handler/enabled? handler-ctx evaluation-context)
-                             :options (handler/options handler-ctx evaluation-context)
-                             :state (handler/state handler-ctx evaluation-context))))))
+                        :type :item
+                        :label (or (handler/label handler-ctx evaluation-context) label)
+                        :tooltip (when tooltip
+                                   (localization/message "command.tooltip"
+                                                         {"command" tooltip
+                                                          "shortcut" (keymap/display-text keymap command "none")}))
+                        :enabled (handler/enabled? handler-ctx evaluation-context)
+                        :options (handler/options handler-ctx evaluation-context)
+                        :state (handler/state handler-ctx evaluation-context))))))
               (fn toolbar-items-reducer
                 ([]
                  (transient []))
@@ -2541,8 +2559,8 @@
     (when-let [md (user-data root ::menubar)]
       (let [^MenuBar menu-bar (:control md)
             menu (cond-> (handler/realize-menu (:menu-id md))
-                         (os/is-mac-os?)
-                         (menu-data-without-icons))]
+                   (os/is-mac-os?)
+                   (menu-data-without-icons))]
         (cond
           (refresh-menubar? menu-bar menu visible-command-contexts keymap)
           (refresh-menubar! menu-bar menu visible-command-contexts keymap localization evaluation-context)
@@ -2748,9 +2766,9 @@
 
 (defn- chain-handler [new-handler-fn ^EventHandler existing-handler]
   (event-handler e
-                 (new-handler-fn e)
-                 (when existing-handler
-                   (.handle existing-handler e))))
+    (new-handler-fn e)
+    (when existing-handler
+      (.handle existing-handler e))))
 
 (defonce/protocol CloseRequestable
   (on-closing [this])
@@ -2761,10 +2779,10 @@
   (on-closing [this] (.getOnCloseRequest this))
   (on-closing! [this f]
     (.setOnCloseRequest this (chain-handler
-                              (fn [^Event e]
-                                (when-not (f e)
-                                  (.consume e)))
-                              (on-closing this)))))
+                               (fn [^Event e]
+                                 (when-not (f e)
+                                   (.consume e)))
+                               (on-closing this)))))
 
 (defonce/protocol Closeable
   (on-closed [this])
@@ -2821,28 +2839,28 @@
   (let [external-dragboard (volatile! nil)]
     (doto scene
       (.addEventFilter DragEvent/DRAG_ENTERED_TARGET
-                       (fn [^DragEvent event]
-                         (when (and (identical? scene (.getTarget event))
-                                    (nil? (.getGestureSource event)))
-                           (vreset! external-dragboard (.getDragboard event)))))
+        (fn [^DragEvent event]
+          (when (and (identical? scene (.getTarget event))
+                     (nil? (.getGestureSource event)))
+            (vreset! external-dragboard (.getDragboard event)))))
       (.addEventFilter DragEvent/DRAG_EXITED_TARGET
-                       (fn [^DragEvent event]
-                         (when (and (identical? scene (.getTarget event))
-                                    (nil? (.getGestureSource event))
-                                    (identical? @external-dragboard (.getDragboard event)))
-                           (vreset! external-dragboard nil))))
+        (fn [^DragEvent event]
+          (when (and (identical? scene (.getTarget event))
+                     (nil? (.getGestureSource event))
+                     (identical? @external-dragboard (.getDragboard event)))
+            (vreset! external-dragboard nil))))
       (.addEventFilter DragEvent/DRAG_DROPPED
-                       (fn [^DragEvent event]
-                         (when (and (nil? (.getGestureSource event))
-                                    (identical? @external-dragboard (.getDragboard event)))
-                           (vreset! external-dragboard nil))))
+        (fn [^DragEvent event]
+          (when (and (nil? (.getGestureSource event))
+                     (identical? @external-dragboard (.getDragboard event)))
+            (vreset! external-dragboard nil))))
       (.addEventFilter MouseEvent/MOUSE_PRESSED
-                       (fn [_]
-                         (vreset! external-dragboard nil)))
+        (fn [_]
+          (vreset! external-dragboard nil)))
       (.addEventFilter MouseEvent/MOUSE_DRAGGED
-                       (fn [^MouseEvent event]
-                         (when @external-dragboard
-                           (.setDragDetect event false)))))))
+        (fn [^MouseEvent event]
+          (when @external-dragboard
+            (.setDragDetect event false)))))))
 
 (defn register-tab-toolbar [^Tab tab toolbar-css-selector menu-id]
   (let [scene (-> tab .getTabPane .getScene)
@@ -3003,7 +3021,6 @@
                                                      (.consume e)
                                                      (run-later (.selectAll t))))
                                                  (user-data! t ::selection-at-focus nil)))))
-
 
 (defmulti customize! (fn [control _ _] (class control)))
 
